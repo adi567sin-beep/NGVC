@@ -1,0 +1,505 @@
+**
+ * gvs_zone1_firmware.ino  (MPU6050 / MPU6500 compatible, no IMU library)
+ * Closed-loop GVS - ZONE 1 (Digital Control Domain) firmware
+ *
+ * Hardware:
+ *   - ESP32 Dev Module
+ *   - MPU6050 or MPU6500 (I2C: SDA 21, SCL 22, addr 0x68)
+ *   - SSD1306 OLED (I2C: SDA 21, SCL 22, addr 0x3C, 128x32)
+ *   - HW-125 SD    (SPI: CS 5, SCK 18, MOSI 23, MISO 19)
+ *   - PC213 opto-isolator input side (PWM on GPIO 25, 5 kHz)
+ *
+ * Libraries (Library Manager):
+ *   Adafruit GFX Library, Adafruit SSD1306, Adafruit BusIO
+ *
+ * Serial Monitor: 115200 baud
+ *   e = ENABLE PWM output    d = DISABLE PWM output (default at boot)
+ *   z = set current posture as the LEVEL (zero) reference
+ */
+
+#define USE_OLED 1   // 1 = OLED connected, 0 = no OLED
+
+#include <Wire.h>
+#include <SPI.h>
+#include <SD.h>
+
+#if USE_OLED
+  #include <Adafruit_GFX.h>
+  #include <Adafruit_SSD1306.h>
+  #define SCREEN_WIDTH  128
+  #define SCREEN_HEIGHT 32
+  #define OLED_ADDR     0x3C
+  Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+  bool oledOk = false;
+#endif
+
+// ---------------- Pins ----------------
+#define CONTROL_PWM_PIN 25
+#define SD_CHIP_SELECT  5
+#define I2C_SDA         21
+#define I2C_SCL         22
+#define MPU_ADDR        0x68
+
+// ---------------- MPU registers ----------------
+#define REG_SMPLRT_DIV    0x19
+#define REG_CONFIG        0x1A
+#define REG_GYRO_CONFIG   0x1B
+#define REG_ACCEL_CONFIG  0x1C
+#define REG_ACCEL_CONFIG2 0x1D   // MPU6500 only (harmless on MPU6050)
+#define REG_ACCEL_XOUT_H  0x3B
+#define REG_PWR_MGMT_1    0x6B
+#define REG_WHO_AM_I      0x75
+
+const float ACCEL_LSB_PER_G   = 16384.0;  // +/-2 g range
+const float GYRO_LSB_PER_DPS  = 65.5;     // +/-500 deg/s range
+
+// ---------------- Control parameters ----------------
+const float TILT_THRESHOLD   = 5.0;   // deadband (deg)
+const float Kp               = 0.15;  // mA per degree beyond deadband
+const float ABSOLUTE_MAX_MA  = 2.0;   // hard ceiling in firmware
+const float RAMP_UP_MA_PER_S = 1.0;   // slew limit for increasing current
+const float ALPHA            = 0.98;  // complementary filter coefficient
+
+// ---------------- Timing ----------------
+const unsigned long LOOP_PERIOD_MS      = 20;    // 50 Hz control loop
+const unsigned long LOG_INTERVAL_MS     = 50;    // 20 Hz SD logging
+const unsigned long SERIAL_INTERVAL_MS  = 200;   // 5 Hz serial telemetry
+const unsigned long OLED_INTERVAL_MS    = 100;   // 10 Hz display refresh
+const unsigned long SD_FLUSH_MS         = 1000;
+const unsigned long HEARTBEAT_MS        = 1000;
+
+// ---------------- PWM ----------------
+const int PWM_FREQ = 5000;
+const int PWM_RESOLUTION = 8; // 0-255
+
+// ---------------- State ----------------
+enum SystemState { STATE_INIT, STATE_STANDBY, STATE_ACTIVE, STATE_CLAMPED, STATE_FAILSAFE };
+SystemState currentState = STATE_INIT;
+
+float posturePitch = 0.0, postureRoll = 0.0;
+float pitchOffset = 0.0, rollOffset = 0.0;   // level reference (set with 'z')
+float gyroBiasX = 0.0, gyroBiasY = 0.0;      // deg/s
+float appliedCurrentmA = 0.0;
+bool  outputEnabled = false;
+int   i2cFailCount = 0;
+int   lastDuty = 0;
+
+unsigned long lastLoopMs = 0, lastLogMs = 0, lastSerialMs = 0;
+unsigned long lastOledMs = 0, lastFlushMs = 0, lastHeartbeatMs = 0;
+unsigned long lastMicros = 0;
+
+bool isSdActive = false;
+File logFile;
+char logPath[24];
+
+// =====================================================
+// PWM helpers
+// =====================================================
+void writePWM(int duty) {
+  duty = constrain(duty, 0, 255);
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+  ledcWrite(CONTROL_PWM_PIN, duty);
+#else
+  ledcWrite(0, duty);
+#endif
+}
+
+void initializePWM() {
+  pinMode(CONTROL_PWM_PIN, OUTPUT);
+  digitalWrite(CONTROL_PWM_PIN, LOW);
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+  ledcAttach(CONTROL_PWM_PIN, PWM_FREQ, PWM_RESOLUTION);
+#else
+  ledcSetup(0, PWM_FREQ, PWM_RESOLUTION);
+  ledcAttachPin(CONTROL_PWM_PIN, 0);
+#endif
+  writePWM(0);
+}
+
+// =====================================================
+// Display + message helpers
+// =====================================================
+void showMessage(const char* l1, const char* l2 = "") {
+  Serial.print(l1); Serial.print(" "); Serial.println(l2);
+#if USE_OLED
+  if (oledOk) {
+    display.clearDisplay();
+    display.setCursor(0, 0);
+    display.println(l1);
+    display.println(l2);
+    display.display();
+  }
+#endif
+}
+
+const char* stateName(SystemState s) {
+  switch (s) {
+    case STATE_STANDBY:  return "STANDBY";
+    case STATE_ACTIVE:   return "ACTIVE";
+    case STATE_CLAMPED:  return "CLAMPED*";
+    case STATE_FAILSAFE: return "FAILSAFE";
+    case STATE_INIT:     return "INIT";
+    default:             return "UNKNOWN";
+  }
+}
+
+#if USE_OLED
+void updateOLED() {
+  if (!oledOk) return;
+  display.clearDisplay();
+
+  display.setCursor(0, 0);
+  display.print(F("P:")); display.print(posturePitch - pitchOffset, 1);
+  display.print(F(" R:")); display.print(postureRoll - rollOffset, 1);
+
+  display.setCursor(0, 11);
+  display.print(F("I:")); display.print(appliedCurrentmA, 2);
+  display.print(F("mA "));
+  display.print(outputEnabled ? F("OUT:ON") : F("OUT:OFF"));
+
+  display.setCursor(0, 22);
+  display.print(stateName(currentState));
+  display.print(isSdActive ? F(" SD:OK") : F(" SD:--"));
+
+  display.display();
+}
+#endif
+
+// =====================================================
+// I2C scanner (helps diagnose wiring)
+// =====================================================
+void scanI2C() {
+  Serial.println(F("Scanning I2C bus..."));
+  int found = 0;
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) {
+      Serial.printf("  Found device at 0x%02X\n", addr);
+      found++;
+    }
+  }
+  if (found == 0) Serial.println(F("  No I2C devices found - check SDA/SCL wiring and power!"));
+}
+
+// =====================================================
+// Failsafe: output off, stays off forever
+// =====================================================
+void enterFailsafe(const char* reason) {
+  currentState = STATE_FAILSAFE;
+  writePWM(0);
+  outputEnabled = false;
+  if (isSdActive && logFile) {
+    logFile.print(millis());
+    logFile.print(",0,0,0,0,0,FAILSAFE\n");
+    logFile.flush();
+  }
+  while (true) {
+    writePWM(0);
+    showMessage("FAILSAFE:", reason);
+    delay(1000);
+  }
+}
+
+// =====================================================
+// Direct MPU6050 / MPU6500 access (no library)
+// =====================================================
+bool mpuWrite(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  return Wire.endTransmission() == 0;
+}
+
+bool mpuReadReg(uint8_t reg, uint8_t &val) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)MPU_ADDR, (uint8_t)1) != 1) return false;
+  val = Wire.read();
+  return true;
+}
+
+bool initIMU() {
+  uint8_t id = 0;
+  if (!mpuReadReg(REG_WHO_AM_I, id)) return false;
+  Serial.printf("IMU WHO_AM_I = 0x%02X ", id);
+  if (id == 0x68)      Serial.println(F("(MPU6050)"));
+  else if (id == 0x70) Serial.println(F("(MPU6500)"));
+  else                 Serial.println(F("(compatible clone - continuing)"));
+
+  if (!mpuWrite(REG_PWR_MGMT_1, 0x00)) return false;   // wake up, internal clock
+  delay(100);
+  mpuWrite(REG_PWR_MGMT_1, 0x01);                      // use gyro X PLL clock
+  delay(10);
+  mpuWrite(REG_SMPLRT_DIV, 0x00);
+  mpuWrite(REG_CONFIG, 0x04);          // gyro low-pass ~20 Hz
+  mpuWrite(REG_GYRO_CONFIG, 0x08);     // +/-500 deg/s
+  mpuWrite(REG_ACCEL_CONFIG, 0x00);    // +/-2 g
+  mpuWrite(REG_ACCEL_CONFIG2, 0x04);   // accel low-pass ~20 Hz (MPU6500)
+  delay(50);
+  return true;
+}
+
+// Reads accel in g, gyro X/Y in deg/s. Returns false on bus failure or dead data.
+bool readIMU(float &ax, float &ay, float &az, float &gx, float &gy) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(REG_ACCEL_XOUT_H);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)MPU_ADDR, (uint8_t)14) != 14) return false;
+
+  int16_t rawAx = (Wire.read() << 8) | Wire.read();
+  int16_t rawAy = (Wire.read() << 8) | Wire.read();
+  int16_t rawAz = (Wire.read() << 8) | Wire.read();
+  Wire.read(); Wire.read();                      // temperature (unused)
+  int16_t rawGx = (Wire.read() << 8) | Wire.read();
+  int16_t rawGy = (Wire.read() << 8) | Wire.read();
+  Wire.read(); Wire.read();                      // gyro Z (unused)
+
+  if (rawAx == 0 && rawAy == 0 && rawAz == 0) return false;   // sensor not producing data
+
+  ax = rawAx / ACCEL_LSB_PER_G;
+  ay = rawAy / ACCEL_LSB_PER_G;
+  az = rawAz / ACCEL_LSB_PER_G;
+  gx = rawGx / GYRO_LSB_PER_DPS;
+  gy = rawGy / GYRO_LSB_PER_DPS;
+  return true;
+}
+
+// =====================================================
+// Gyro calibration
+// =====================================================
+void calibrateSensors() {
+  showMessage("CALIBRATING IMU", "Keep device still");
+  const int N = 300;
+  float sumX = 0, sumY = 0;
+  int good = 0;
+  for (int i = 0; i < N; i++) {
+    float ax, ay, az, gx, gy;
+    if (readIMU(ax, ay, az, gx, gy)) {
+      sumX += gx;
+      sumY += gy;
+      good++;
+    }
+    delay(10);
+  }
+  if (good < N / 2) enterFailsafe("IMU CAL FAILED");
+  gyroBiasX = sumX / good;
+  gyroBiasY = sumY / good;
+
+  // Seed the filter from the accelerometer so it starts at the true angle
+  float ax, ay, az, gx, gy;
+  if (readIMU(ax, ay, az, gx, gy)) {
+    posturePitch = atan2f(ay, az) * 180.0 / M_PI;
+    postureRoll  = atan2f(-ax, sqrtf(ay * ay + az * az)) * 180.0 / M_PI;
+  }
+
+  Serial.printf("Gyro bias X=%.3f Y=%.3f deg/s\n", gyroBiasX, gyroBiasY);
+  Serial.printf("Start angles: pitch=%.2f roll=%.2f deg\n", posturePitch, postureRoll);
+  showMessage("CALIBRATION DONE");
+  delay(800);
+}
+
+// =====================================================
+// SD card
+// =====================================================
+void initSD() {
+  Serial.println(F("Initialising SD card..."));
+  if (!SD.begin(SD_CHIP_SELECT)) {
+    isSdActive = false;
+    showMessage("WARNING:", "SD OFFLINE");
+    delay(1500);
+    return;
+  }
+  // New file every session: gvs_log_001.csv, 002, ...
+  for (int n = 1; n < 1000; n++) {
+    snprintf(logPath, sizeof(logPath), "/gvs_log_%03d.csv", n);
+    if (!SD.exists(logPath)) break;
+  }
+  logFile = SD.open(logPath, FILE_WRITE);
+  if (!logFile) {
+    isSdActive = false;
+    showMessage("WARNING:", "SD FILE ERROR");
+    delay(1500);
+    return;
+  }
+  logFile.println("Time_ms,Pitch_deg,Roll_deg,Current_mA,PWM_Duty,Output_Enabled,System_State");
+  logFile.flush();
+  isSdActive = true;
+  Serial.print(F("Logging to ")); Serial.println(logPath);
+  showMessage("SD LOGGER OK", logPath);
+  delay(1000);
+}
+
+// =====================================================
+// Setup
+// =====================================================
+void setup() {
+  Serial.begin(115200);
+  delay(1500);   // give the Serial Monitor time to attach after reset
+
+  initializePWM();   // PWM = 0 before anything else
+
+  Serial.println();
+  Serial.println(F("========================================"));
+  Serial.println(F(" DSU GVS Core - Zone 1 Firmware"));
+  Serial.println(F(" Serial OK @ 115200 baud"));
+  Serial.println(F("========================================"));
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(100000);   // 100 kHz is most tolerant of breadboard wiring
+  scanI2C();
+
+#if USE_OLED
+  Wire.beginTransmission(OLED_ADDR);
+  bool oledPresent = (Wire.endTransmission() == 0);
+  if (oledPresent && display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
+    oledOk = true;
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    Serial.println(F("OLED OK"));
+  } else {
+    oledOk = false;
+    Serial.println(F("OLED NOT FOUND at 0x3C - continuing without display"));
+  }
+#endif
+
+  showMessage("DSU GVS Zone 1", "Checking HW...");
+  delay(800);
+
+  if (!initIMU()) {
+    Serial.println(F("IMU NOT RESPONDING - check wiring (SDA21, SCL22, 3V3, GND)"));
+    enterFailsafe("IMU OFFLINE");
+  }
+  Serial.println(F("IMU OK"));
+
+  calibrateSensors();
+  initSD();
+
+  // Start with the posture at boot as the level reference
+  pitchOffset = posturePitch;
+  rollOffset  = postureRoll;
+  Serial.printf("Level reference set at boot: pitch=%.2f roll=%.2f\n", pitchOffset, rollOffset);
+
+  currentState = STATE_STANDBY;
+  Serial.println(F("Setup complete. PWM output DISABLED."));
+  Serial.println(F("Commands: e = enable PWM, d = disable PWM, z = set level reference"));
+  lastMicros = micros();
+  lastLoopMs = millis();
+}
+
+// =====================================================
+// Main loop
+// =====================================================
+void loop() {
+  unsigned long nowMs = millis();
+
+  // ---- Heartbeat (proves the loop is running) ----
+  if (nowMs - lastHeartbeatMs >= HEARTBEAT_MS) {
+    lastHeartbeatMs = nowMs;
+    Serial.printf("[hb] t=%lus state=%s out=%s sd=%s\n",
+                  nowMs / 1000, stateName(currentState),
+                  outputEnabled ? "ON" : "OFF", isSdActive ? "OK" : "OFF");
+  }
+
+  // ---- Serial commands ----
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == 'e') { outputEnabled = true;  Serial.println(F(">> PWM OUTPUT ENABLED")); }
+    if (c == 'd') { outputEnabled = false; writePWM(0); Serial.println(F(">> PWM OUTPUT DISABLED")); }
+    if (c == 'z') {
+      pitchOffset = posturePitch;
+      rollOffset  = postureRoll;
+      Serial.printf(">> Level reference set: pitch=%.2f roll=%.2f\n", pitchOffset, rollOffset);
+    }
+  }
+
+  // ---- Fixed-rate control loop ----
+  if (nowMs - lastLoopMs < LOOP_PERIOD_MS) return;
+  lastLoopMs = nowMs;
+
+  unsigned long nowUs = micros();
+  float dt = (nowUs - lastMicros) / 1000000.0f;
+  lastMicros = nowUs;
+  if (dt <= 0.0f || dt > 0.5f) dt = LOOP_PERIOD_MS / 1000.0f;
+
+  // ---- IMU read with failsafe ----
+  float ax, ay, az, gx, gy;
+  if (!readIMU(ax, ay, az, gx, gy)) {
+    i2cFailCount++;
+    writePWM(0);   // drop output immediately on any bad read
+    Serial.printf("IMU read failed (%d/3)\n", i2cFailCount);
+    if (i2cFailCount >= 3) enterFailsafe("IMU BUS LOST");
+    return;
+  }
+  i2cFailCount = 0;
+
+  float gyroRateX = gx - gyroBiasX;   // deg/s
+  float gyroRateY = gy - gyroBiasY;
+
+  float accelPitch = atan2f(ay, az) * 180.0 / M_PI;
+  float accelRoll  = atan2f(-ax, sqrtf(ay * ay + az * az)) * 180.0 / M_PI;
+
+  // ---- Complementary filter ----
+  posturePitch = ALPHA * (posturePitch + gyroRateX * dt) + (1.0f - ALPHA) * accelPitch;
+  postureRoll  = ALPHA * (postureRoll  + gyroRateY * dt) + (1.0f - ALPHA) * accelRoll;
+
+  // Angles relative to the level reference
+  float relPitch = posturePitch - pitchOffset;
+  float relRoll  = postureRoll  - rollOffset;
+
+  // ---- Proportional controller ----
+  float worst = fmaxf(fabsf(relPitch), fabsf(relRoll));
+  float targetmA = 0.0;
+  if (worst > TILT_THRESHOLD) {
+    targetmA = Kp * (worst - TILT_THRESHOLD);
+    currentState = STATE_ACTIVE;
+  } else {
+    currentState = STATE_STANDBY;
+  }
+
+  // ---- Hard clamp ----
+  if (targetmA >= ABSOLUTE_MAX_MA) {
+    targetmA = ABSOLUTE_MAX_MA;
+    currentState = STATE_CLAMPED;
+  }
+
+  // ---- Slew limit (ramp up slowly, drop instantly) ----
+  float maxStep = RAMP_UP_MA_PER_S * dt;
+  if (targetmA > appliedCurrentmA + maxStep) appliedCurrentmA += maxStep;
+  else appliedCurrentmA = targetmA;
+
+  // ---- Map to PWM duty ----
+  int duty = (int)roundf((appliedCurrentmA / ABSOLUTE_MAX_MA) * 255.0f);
+  duty = constrain(duty, 0, 255);
+  lastDuty = outputEnabled ? duty : 0;
+  writePWM(lastDuty);
+
+  // ---- Serial telemetry ----
+  if (nowMs - lastSerialMs >= SERIAL_INTERVAL_MS) {
+    lastSerialMs = nowMs;
+    Serial.printf("P:%6.2f R:%6.2f | I:%5.3f mA | duty:%3d | out:%s | %s\n",
+                  relPitch, relRoll, appliedCurrentmA, lastDuty,
+                  outputEnabled ? "ON " : "OFF", stateName(currentState));
+  }
+
+  // ---- OLED refresh ----
+#if USE_OLED
+  if (nowMs - lastOledMs >= OLED_INTERVAL_MS) {
+    lastOledMs = nowMs;
+    updateOLED();
+  }
+#endif
+
+  // ---- SD logging ----
+  if (isSdActive && (nowMs - lastLogMs >= LOG_INTERVAL_MS)) {
+    lastLogMs = nowMs;
+    logFile.printf("%lu,%.2f,%.2f,%.3f,%d,%d,%s\n",
+                   nowMs, relPitch, relRoll, appliedCurrentmA,
+                   lastDuty, outputEnabled ? 1 : 0, stateName(currentState));
+    if (nowMs - lastFlushMs >= SD_FLUSH_MS) {
+      lastFlushMs = nowMs;
+      logFile.flush();
+    }
+  }
+}
